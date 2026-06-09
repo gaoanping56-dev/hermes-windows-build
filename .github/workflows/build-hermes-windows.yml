@@ -1,0 +1,130 @@
+name: Build Hermes Windows Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      hermes_branch:
+        description: "Hermes agent branch/tag to build"
+        required: true
+        default: "main"
+      skip_playwright_browser:
+        description: "Skip Playwright Chromium download to avoid browser-cache failures"
+        required: true
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  build:
+    name: Build Hermes Desktop on Windows
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    env:
+      HERMES_BRANCH: ${{ inputs.hermes_branch }}
+      HERMES_HOME: ${{ github.workspace }}\hermes-home
+      ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+      PLAYWRIGHT_DOWNLOAD_HOST: https://npmmirror.com/mirrors/playwright
+      npm_config_registry: https://registry.npmjs.org/
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      WIN_CSC_LINK: ""
+      WIN_CSC_KEY_PASSWORD: ""
+
+    steps:
+      - name: Show runner info
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          Write-Host "Workspace: $env:GITHUB_WORKSPACE"
+          Write-Host "Hermes branch: $env:HERMES_BRANCH"
+          git --version
+          node --version
+          npm --version
+          python --version
+
+      - name: Configure npm retry behavior
+        shell: pwsh
+        run: |
+          npm config set fetch-retries 5
+          npm config set fetch-retry-mintimeout 20000
+          npm config set fetch-retry-maxtimeout 120000
+          npm config set audit false
+          npm config set fund false
+          npm config list
+
+      - name: Download Hermes installer script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.ps1" `
+            -OutFile "install.ps1" `
+            -UseBasicParsing
+          Get-Item .\install.ps1 | Format-List FullName,Length
+
+      - name: Run Hermes installer through desktop build stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ inputs.skip_playwright_browser }}" -eq "true") {
+            $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
+            Write-Host "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1"
+          }
+
+          .\install.ps1 `
+            -Branch "$env:HERMES_BRANCH" `
+            -IncludeDesktop `
+            -NonInteractive
+
+      - name: Locate build outputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          Write-Host "Hermes home: $env:HERMES_HOME"
+          Write-Host "Searching for Hermes.exe..."
+          Get-ChildItem "$env:HERMES_HOME" -Recurse -Filter "Hermes.exe" -ErrorAction SilentlyContinue | Select-Object FullName,Length,LastWriteTime
+          Write-Host "Searching release directories..."
+          Get-ChildItem "$env:HERMES_HOME" -Recurse -Directory -Filter "*-unpacked" -ErrorAction SilentlyContinue | Select-Object FullName
+
+      - name: Package Hermes win-unpacked output
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $desktopDir = Join-Path $env:HERMES_HOME "hermes-agent\apps\desktop\release"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "artifact"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $candidate = @(
+            (Join-Path $desktopDir "win-unpacked"),
+            (Join-Path $desktopDir "win-arm64-unpacked")
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $candidate) {
+            Write-Host "Release directory not found under $desktopDir"
+            Get-ChildItem $env:HERMES_HOME -Recurse -ErrorAction SilentlyContinue | Select-Object -First 200 FullName
+            throw "No Hermes desktop unpacked output found"
+          }
+
+          $zip = Join-Path $outDir "Hermes-Windows-unpacked.zip"
+          Compress-Archive -Path (Join-Path $candidate "*") -DestinationPath $zip -Force
+          Get-Item $zip | Format-List FullName,Length
+
+      - name: Upload Hermes Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hermes-Windows-unpacked
+          path: artifact/Hermes-Windows-unpacked.zip
+          retention-days: 7
+
+      - name: Upload installer logs if present
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-build-logs
+          path: |
+            ${{ github.workspace }}\hermes-home\logs\**
+            ${{ runner.temp }}\hermes-*.log
+          retention-days: 7
+          if-no-files-found: ignore
